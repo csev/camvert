@@ -161,23 +161,82 @@ inside the input package.
 
 ### Convert a directory of projects
 
-From a directory containing the original projects:
+Use the included `camvert-folder.sh` batch command. From the directory
+containing your original `cam3` folder, run:
 
 ```bash
-mkdir -p ../cam-modern
-
-for p in *.cmproj; do
-    case "$p" in
-        *-upgraded.cmproj|Converted\ *) continue ;;
-    esac
-    python3 ~/dev/camvert/camvert.py "$p" "../cam-modern/$p" ||
-        echo "FAILED: $p" >&2
-done
+bash ~/dev/camvert/camvert-folder.sh cam3
 ```
 
-Adjust the path to the script for your installation. This keeps the original
-archive and converted projects in separate directories. Conversion errors are
-reported, and the loop continues with the next project.
+Adjust the repository path as needed. You can also pass an absolute path,
+including a folder on a removable drive:
+
+```bash
+bash ~/dev/camvert/camvert-folder.sh "/Volumes/ARCHIVE/cam3"
+```
+
+The script creates a sibling folder named `cam3-converted`, keeping the
+original project filenames. It uses `camvert.py` in the same repository
+as the batch script, or the installed `camvert` command on PATH.
+
+The batch command:
+
+- Processes `.cmproj` directories immediately inside the source folder.
+- Leaves original projects unchanged.
+- Skips intermediate or previously generated projects whose names end in
+  `-upgraded.cmproj` or `-Modern.cmproj`, or begin with `Converted `.
+- Skips outputs that already exist, so the batch can be rerun.
+- Continues after individual conversion failures.
+- Reports converted, skipped and failed counts, and exits nonzero if any
+  conversion failed.
+
+An existing output is skipped, not revalidated. Inspect the batch summary
+and review any failed projects before proceeding.
+
+### Final migration and archiving
+
+The recommended three-folder workflow is:
+
+```text
+cam3/              Original Camtasia 3 archives
+cam3-converted/    Intermediate packages created by camvert-folder.sh
+cam26/             Final standalone projects saved by Camtasia 2026
+```
+
+1. Run the batch command to create the `cam3-converted` sibling.
+2. Open each intermediate project in Camtasia 2026 and accept the conversion
+   prompt.
+3. Save As a standalone project into your separate `cam26` folder,
+   preferably on your internal drive or other permanent storage.
+4. Verify the timeline, audio synchronization, and all referenced media.
+5. Retain the original archives and final modern projects. Discard
+   intermediates only after confirming that the final projects work without
+   them.
+
+A removable SSD makes a useful conversion workspace: place the originals
+and intermediate packages on the SSD, then Save As to a permanent
+`cam26` folder on another volume. Close Camtasia, eject the SSD, and
+reopen the final project. Successful playback with the SSD disconnected
+is a practical check that there are no accidental dependencies on the
+intermediate files.
+
+Camtasia may use hard links to share media when saving projects on the same
+volume. As a result, a single `du -s *` command can make later packages
+appear much smaller than expected. On macOS, use `du -slh *.cmproj` to count
+hard-linked files in each package, or measure each package separately.
+Hard links cannot cross filesystems, which is another useful reason to
+save the final standalone archive on a different volume.
+
+Optionally inspect final media references with `jq` (not required by camvert):
+
+```bash
+cd cam26/CC-03-DNS.cmproj
+jq -r '.sourceBin[].src' project.tscproj
+```
+
+For a standalone project, the media paths should resolve inside the project
+package. Check that the files exist, and verify actual playback with the
+conversion drive disconnected before deleting intermediate copies.
 
 ## How it works
 
