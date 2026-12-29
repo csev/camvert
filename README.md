@@ -15,35 +15,100 @@ project converter.
 
 The original project is never modified.
 
-## Requirements
+## Requirements and tested environment
 
-- macOS (tested on an Apple Silicon M1 Mac running macOS 26 Tahoe)
-- Python 3.9 or later
-- FFmpeg and FFprobe, with the `libx264` encoder and Apple's AudioToolbox AAC
-  decoder (`aac_at`)
-- Modern Camtasia for the final upgrade and editing (tested with Camtasia
-  2026.0.5)
+| Component | Requirement / tested version |
+| --- | --- |
+| Operating system | macOS; tested on macOS 26 Tahoe |
+| Hardware | Apple Silicon M1; Intel Macs have not been tested |
+| Python | Python 3.9 or later |
+| FFmpeg and FFprobe | Tested with Homebrew FFmpeg 9.0.2 |
+| FFmpeg decoders | TSCC2 (screen video) and `aac_at` (Apple AudioToolbox) |
+| FFmpeg encoder | `libx264` (H.264 screen output) |
+| Camtasia | Original project from Mac 3.1.7; final upgrade tested in 2026.0.5 |
 
-No old Intel Mac or legacy Camtasia installation is needed to run the converter.
+The **Apple AudioToolbox AAC decoder (`aac_at`) is critical**. The ordinary
+FFmpeg AAC decoder cannot decode the older 16 kHz AAC-LD audio used in the
+tested recordings. A generic Linux or Windows FFmpeg installation is not
+sufficient for this migration path.
 
-Install FFmpeg with Homebrew if necessary:
+The script uses only the Python standard library. No virtual environment,
+pip packages, old Intel Mac, or legacy Camtasia installation is required.
+Modern Camtasia is required for the final project upgrade and editing.
+
+Use complete, standalone project packages on local storage with enough free
+space for a temporary copy, converted media, and the final Camtasia upgrade.
+Keep the original archives.
+
+## Installation
+
+Place `install.sh` next to `camvert.py` in the repository, then run:
 
 ```bash
-brew install ffmpeg
+bash install.sh
 ```
 
-Check that the Apple AudioToolbox decoder is available:
+The installer is invoked with Bash, so it does not need executable permissions.
+
+The installer checks the macOS environment, uses Homebrew to install missing
+Python or FFmpeg dependencies, verifies the required FFmpeg decoders and
+encoder, and installs the Python script as `~/.local/bin/camvert`.
+It uses no sudo and installs no Python packages.
+
+Homebrew is needed only if dependencies are missing. If you do not already have
+it, follow the instructions at <https://brew.sh/>. The installer does not
+download or execute the Homebrew installer on your behalf.
+
+Run a read-only environment check with:
 
 ```bash
-ffmpeg -decoders 2>/dev/null | grep aac_at
+bash install.sh --check
 ```
 
-If the decoder is missing, use a macOS FFmpeg build that includes AudioToolbox.
+If you already have a different copy of the command installed, the installer
+will not overwrite it unless you explicitly run:
 
-The script uses only the Python standard library. There are no additional
-Python packages to install.
+```bash
+bash install.sh --force
+```
+
+The command install location can be overridden using `CAMVERT_BIN_DIR`.
+
+### PATH and manual setup
+
+Make sure the Homebrew and user-local executable directories are available in
+your shell. On an Apple Silicon Mac with default Homebrew installation:
+
+```bash
+eval "$(/opt/homebrew/bin/brew shellenv)"
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+On an Intel Mac with a default Homebrew installation, use
+`/usr/local/bin/brew` instead. Add the appropriate lines to your shell's startup
+file if you want them to persist.
+
+Alternatively, install dependencies manually and run the script directly
+without installing the `camvert` command:
+
+```bash
+brew install python ffmpeg
+python3 --version
+ffmpeg -version
+ffprobe -version
+ffmpeg -hide_banner -decoders 2>/dev/null | grep -E 'aac_at|tscc2'
+ffmpeg -hide_banner -encoders 2>/dev/null | grep libx264
+python3 camvert.py --version
+```
+
+If a codec check fails, confirm which FFmpeg is being used with
+`command -v ffmpeg`. Use a macOS build that includes the required decoders
+and encoder.
 
 ## Usage
+
+If you ran the installer, you can use `camvert` in place of
+`python3 camvert.py` in the examples below.
 
 Start with a standalone Camtasia 3 project package (`.cmproj`) that contains its
 source media. Run a dry run to check the recording layout and source references:
