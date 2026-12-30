@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Experimental Camtasia Mac 3 (.cmproj) media migration, v0.1.
+"""Experimental Camtasia Mac 3 (.cmproj) media migration, v0.3.
 
 Requires Python 3, ffmpeg/ffprobe and Apple's aac_at decoder for legacy audio.
 Keeps the original timeline schema; open the resulting copy in newer Camtasia.
 Supported input: schema 0.5; CMREC directory with screen.mov and optionally
-camera.mov (video + audio), in the track order found in CC-03-DNS.
+camera.mov (video + audio) and an additional audiotrack0.mov (PCM float).
+Referenced external media is consolidated by default. Use --no-allow-external
+to restrict conversion to standalone projects.
 No cursor data conversion. Never changes the source project.
 """
 import argparse
@@ -17,7 +19,7 @@ import sys
 import tempfile
 from fractions import Fraction
 
-VERSION = "0.1"
+VERSION = "0.3"
 
 
 def run(args, capture=False):
@@ -58,40 +60,75 @@ def contained(root, name):
     return path
 
 
-def make_plan(project, root):
+def make_plan(project, root, allow_external=True):
     if project.get("version") != "0.5":
         raise ValueError("Only original Camtasia schema 0.5 has been tested.")
     ids = [n["id"] for n in nodes(project) if type(n.get("id")) is int]
     next_id = max(ids, default=0) + 1
     plans = []
+    external_files = []
     for source in project["sourceBin"]:
-        path = contained(root, source["src"])
+        path = (root / source["src"]).resolve()
+        external = not path.is_relative_to(root)
+        if external and not allow_external:
+            raise ValueError(f"Media is outside the standalone project: {source['src']} "
+                             "(remove --no-allow-external to consolidate trusted media)")
         if not path.exists():
             raise ValueError(f"Referenced media does not exist: {path}")
         if path.suffix.lower() != ".cmrec":
+            if external:
+                if not path.is_file():
+                    raise ValueError(f"External source is not a regular media file: {path}")
+                folder = f"./media/cmupgrade-external-{source['id']}"
+                if (root / folder).exists():
+                    raise ValueError(f"Output media folder already exists: {folder}")
+                output = f"{folder}/{path.name}"
+                external_files.append((path, output))
+                source["src"] = output
+            else:
+                # Even an absolute path inside the original must become portable.
+                source["src"] = "./" + path.relative_to(root).as_posix()
             continue
         tracks = source["sourceTracks"]
         types = [t["type"] for t in tracks]
-        if types not in ([0], [0, 0, 2]):
+        if types not in ([0], [0, 0, 2], [0, 0, 2, 2]):
             raise ValueError(f"Unsupported track layout {types}: {path}")
         if any(t["range"][0] != 0 for t in tracks):
             raise ValueError(f"Nonzero source range start: {path}")
         if not (path / "screen.mov").is_file():
             raise ValueError(f"Missing screen.mov: {path}")
-        if len(tracks) == 3 and not (path / "camera.mov").is_file():
+        if len(tracks) >= 3 and not (path / "camera.mov").is_file():
             raise ValueError(f"Missing camera.mov: {path}")
-        # Preserve original IDs for screens; allocate a collision-free ID for camera.
-        camera_id = next_id if len(tracks) == 3 else None
+        extra_index = None
+        camera_audio_index = 2 if len(tracks) == 3 else None
+        if len(tracks) == 4:
+            # Observed in BB-01: separate 32-bit system audio precedes
+            # the embedded (compressed) camera audio in the legacy source bin.
+            # Refuse ambiguous layouts rather than guessing.
+            candidates = [i for i in (2, 3) if tracks[i]["bitDepth"] == 32]
+            if len(candidates) != 1:
+                raise ValueError(f"Ambiguous additional audio track: {path}")
+            extra_index = candidates[0]
+            camera_audio_index = 3 if extra_index == 2 else 2
+            if not (path / "audiotrack0.mov").is_file():
+                raise ValueError(f"Missing audiotrack0.mov: {path}")
+        camera_id = next_id if camera_audio_index is not None else None
         if camera_id is not None:
+            next_id += 1
+        extra_id = next_id if extra_index is not None else None
+        if extra_id is not None:
             next_id += 1
         folder = f"./media/cmupgrade-{source['id']}"
         screen = f"{folder}/screen-modern.mp4"
         camera = f"{folder}/camera-modern.mov"
-        if contained(root, folder).exists():
+        extra = f"{folder}/system-audio.wav"
+        if (root / folder).exists():
             raise ValueError(f"Output media folder already exists: {folder}")
         plans.append(dict(old=source, path=path, camera_id=camera_id,
-                          screen=screen, camera=camera))
-    return plans
+                          screen=screen, camera=camera, external=external,
+                          camera_audio_index=camera_audio_index,
+                          extra_index=extra_index, extra_id=extra_id, extra=extra))
+    return plans, external_files
 
 
 def rewrite(project, plans):
@@ -119,13 +156,23 @@ def rewrite(project, plans):
             camera["id"] = cid
             camera["src"] = p["camera"]
             camera["rect"] = [0, 0, *original_tracks[1]["trackRect"][2:]]
-            camera["sourceTracks"] = copy.deepcopy(original_tracks[1:])
+            camera["sourceTracks"] = copy.deepcopy(
+                [original_tracks[1], original_tracks[p["camera_audio_index"]]])
             for track in camera["sourceTracks"]:
                 track["metaData"] = ""
             camera["sourceTracks"][1]["bitDepth"] = 16
             result.append(camera)
             mapping[(sid, 1)] = (cid, 0)
-            mapping[(sid, 2)] = (cid, 1)
+            mapping[(sid, p["camera_audio_index"])] = (cid, 1)
+        if p["extra_id"] is not None:
+            extra = copy.deepcopy(source)
+            extra["id"] = p["extra_id"]
+            extra["src"] = p["extra"]
+            extra["rect"] = [0, 0, 0, 0]
+            extra["sourceTracks"] = [copy.deepcopy(original_tracks[p["extra_index"]])]
+            extra["sourceTracks"][0]["metaData"] = ""
+            result.append(extra)
+            mapping[(sid, p["extra_index"])] = (p["extra_id"], 0)
     # Check references before changing anything. Unknown reference types fail closed.
     refs = []
     for node in nodes(project["timeline"]):
@@ -136,13 +183,13 @@ def rewrite(project, plans):
         kind = node.get("_type")
         if key not in mapping or kind not in ("VMFile", "ScreenVMFile", "AMFile"):
             raise ValueError(f"Unsupported timeline reference: {kind} {key}")
-        expected = "AMFile" if key[1] == 2 else "video"
+        expected = "AMFile" if by_id[sid]["old"]["sourceTracks"][key[1]]["type"] == 2 else "video"
         if (kind == "AMFile") != (expected == "AMFile"):
             raise ValueError(f"Unexpected track type: {kind} {key}")
         if kind == "ScreenVMFile" and key[1] != 0:
             raise ValueError(f"Unexpected screen track: {key}")
-        refs.append((node, mapping[key]))
-    for node, (sid, track) in refs:
+        refs.append((node, mapping[key], key[1] == by_id[sid]["camera_audio_index"]))
+    for node, (sid, track), camera_audio in refs:
         node["src"] = sid
         node["trackNumber"] = track
         if node["_type"] == "ScreenVMFile":
@@ -154,7 +201,7 @@ def rewrite(project, plans):
             if node.get("effects"):
                 print("WARNING: screen clip has effects; verify them in Camtasia.",
                       file=sys.stderr)
-        elif node["_type"] == "AMFile":
+        elif node["_type"] == "AMFile" and camera_audio:
             node.setdefault("attributes", {})["bitDepth"] = 16
     project["sourceBin"] = result
     return len(refs)
@@ -199,15 +246,45 @@ def convert(p, stage):
     if [s["codec_type"] for s in streams] != ["video", "audio"]:
         raise ValueError("Converted camera has unexpected stream layout.")
     duration_check(streams[0], seconds(tracks[1]), "Converted camera")
-    duration_check(streams[1], seconds(tracks[2]), "Converted audio")
+    audio_track = tracks[p["camera_audio_index"]]
+    duration_check(streams[1], seconds(audio_track), "Converted audio")
     if (streams[0].get("width"), streams[0].get("height")) != tuple(tracks[1]["trackRect"][2:]):
         raise ValueError("Camera resolution changed.")
-    if (int(streams[1]["sample_rate"]) != tracks[2]["sampleRate"]
-            or streams[1]["channels"] != tracks[2]["numChannels"]):
+    if (int(streams[1]["sample_rate"]) != audio_track["sampleRate"]
+            or streams[1]["channels"] != audio_track["numChannels"]):
         raise ValueError("Audio channel count or sample rate changed.")
 
+    if p["extra_id"] is not None:
+        extra_track = tracks[p["extra_index"]]
+        extra_in = p["path"] / "audiotrack0.mov"
+        extra_out = stage / p["extra"]
+        extra_streams = probe(extra_in)["streams"]
+        if len(extra_streams) != 1 or extra_streams[0].get("codec_name") != "pcm_f32le":
+            raise ValueError(f"Unsupported separate audio format: {extra_in}")
+        run(["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "warning", "-n",
+             "-i", extra_in, "-map", "0:a:0", "-c:a", "copy", extra_out])
+        streams = probe(extra_out)["streams"]
+        if len(streams) != 1 or streams[0].get("codec_name") != "pcm_f32le":
+            raise ValueError("Converted separate audio has unexpected format.")
+        audio = streams[0]
+        duration_check(audio, seconds(extra_track), "Converted separate audio")
+        if (int(audio["sample_rate"]) != extra_track["sampleRate"]
+                or audio["channels"] != extra_track["numChannels"]):
+            raise ValueError("Separate audio channel count or sample rate changed.")
 
-def upgrade(root, output, dry=False):
+
+def verify_package(project, stage):
+    # All referenced files must physically resolve within the new package.
+    for source in project["sourceBin"]:
+        src = source["src"]
+        if Path(src).is_absolute():
+            raise ValueError(f"Unexpected absolute output media reference: {src}")
+        path = contained(stage, src)
+        if not path.is_file():
+            raise ValueError(f"Missing output media: {src}")
+
+
+def upgrade(root, output, dry=False, allow_external=True):
     if not root.is_dir() or root.suffix.lower() != ".cmproj":
         raise ValueError("Input must be a standalone .cmproj directory.")
     if output.suffix.lower() != ".cmproj":
@@ -215,15 +292,21 @@ def upgrade(root, output, dry=False):
     if output.exists() or output.is_symlink() or output.is_relative_to(root):
         raise ValueError(f"Refusing to overwrite or write inside input: {output}")
     project = json.loads((root / "project.tscproj").read_text(encoding="utf-8"))
-    plans = make_plan(project, root)
-    if not plans:
-        raise ValueError("No legacy CMREC recordings found.")
+    plans, external_files = make_plan(project, root, allow_external)
+    if not plans and not external_files:
+        raise ValueError("No legacy CMREC recordings or external files to consolidate.")
     refs = rewrite(project, plans)
     for p in plans:
         print(f"Recording {p['old']['id']}: {p['path'].name}")
+        if p["external"]:
+            print(f"  External recording: {p['path']}")
         print(f"  screen -> {p['screen']}")
         if p["camera_id"] is not None:
             print(f"  camera/audio -> {p['camera']} (source {p['camera_id']})")
+        if p["extra_id"] is not None:
+            print(f"  separate audio -> {p['extra']} (source {p['extra_id']})")
+    for path, dest in external_files:
+        print(f"External media: {path} -> {dest}")
     print(f"{len(plans)} recording(s), {refs} timeline reference(s) to migrate.")
     print("WARNING: editable cursor data will not be carried over.")
     if dry:
@@ -235,7 +318,7 @@ def upgrade(root, output, dry=False):
     if any(p["camera_id"] is not None for p in plans):
         if "aac_at" not in run(["ffmpeg", "-hide_banner", "-decoders"], capture=True):
             raise ValueError("FFmpeg must include Apple's aac_at decoder.")
-    skip = {p["path"] for p in plans}
+    skip = {p["path"] for p in plans} | {path for path, _ in external_files}
     # Omit converted recordings and stale autosave, leaving other assets untouched.
     def ignore(directory, names):
         base = Path(directory)
@@ -244,8 +327,13 @@ def upgrade(root, output, dry=False):
     with tempfile.TemporaryDirectory(prefix=".cmupgrade-", dir=output.parent) as td:
         stage = Path(td) / "project.cmproj"
         shutil.copytree(root, stage, ignore=ignore)
+        for path, dest in external_files:
+            target = stage / dest
+            target.parent.mkdir(parents=True, exist_ok=False)
+            shutil.copy2(path, target)
         for p in plans:
             convert(p, stage)
+        verify_package(project, stage)
         (stage / "project.tscproj").write_text(
             json.dumps(project, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         if output.exists() or output.is_symlink():
@@ -260,6 +348,14 @@ def main():
     parser.add_argument("project", type=Path)
     parser.add_argument("output", nargs="?", type=Path)
     parser.add_argument("--dry-run", action="store_true")
+    external = parser.add_mutually_exclusive_group()
+    external.add_argument("--allow-external", "--allow_external", dest="allow_external",
+                          action="store_true",
+                          help="Consolidate referenced external media (default)")
+    external.add_argument("--no-allow-external", dest="allow_external",
+                          action="store_false",
+                          help="Reject media outside the original project package")
+    parser.set_defaults(allow_external=True)
     parser.add_argument("--version", action="version", version=VERSION)
     args = parser.parse_args()
     root = args.project.expanduser().resolve()
@@ -268,7 +364,7 @@ def main():
     # Resolve parent, but don't resolve the final component (could be a symlink).
     output = output.parent.resolve() / output.name
     try:
-        upgrade(root, output, args.dry_run)
+        upgrade(root, output, args.dry_run, args.allow_external)
     except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError) as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 1

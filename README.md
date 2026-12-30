@@ -15,6 +15,12 @@ project converter.
 
 The original project is never modified.
 
+**Archive migration result:** All 16 projects in Dr. Chuck's Internet History,
+Technology, and Security (IHTS) Camtasia archive successfully completed media
+conversion and project preparation. The initial batch converted 14 projects;
+the two remaining projects required support for a separate audio track and an
+external recording reference.
+
 ## Requirements and tested environment
 
 | Component | Requirement / tested version |
@@ -36,8 +42,10 @@ The script uses only the Python standard library. No virtual environment,
 pip packages, old Intel Mac, or legacy Camtasia installation is required.
 Modern Camtasia is required for the final project upgrade and editing.
 
-Use complete, standalone project packages on local storage with enough free
-space for a temporary copy, converted media, and the final Camtasia upgrade.
+Use complete project packages on local storage with enough free space for a
+temporary copy, converted media, and the final Camtasia upgrade. Standalone
+packages are preferred; camvert also consolidates accessible external media
+by default. Use `--no-allow-external` to reject external references.
 Keep the original archives.
 
 ## Installation
@@ -159,6 +167,48 @@ python3 camvert.py CC-03-DNS.cmproj \
 The converter refuses to overwrite an existing project or write an output
 inside the input package.
 
+### Projects with external media
+
+Some older Camtasia projects reference recordings or other media in another
+project package rather than containing their own copies.
+
+Version 0.2 introduced external media consolidation using `--allow-external`.
+Starting with version 0.3, this is enabled by default, including when running
+the batch conversion script.
+
+Preview the operation and inspect the reported external paths:
+
+```bash
+python3 camvert.py --dry-run BB-04-Mosaic-99.cmproj
+```
+
+Then convert the project normally:
+
+```bash
+python3 camvert.py BB-04-Mosaic-99.cmproj
+```
+
+Referenced external CMREC recordings are converted directly from their original
+location. Other referenced external media files are copied into the output
+package with relative source paths. The converter checks that all resulting
+source references resolve to files inside the new package before publishing it.
+
+The original project and external media are not modified. All referenced media
+must still be accessible at their recorded paths, including absolute paths.
+The converter does not locate missing media or repair paths after an archive
+has been moved.
+
+Convert only trusted projects, since external consolidation permits reading
+and copying files outside the original package. To require standalone input
+and reject all external references, use:
+
+```bash
+python3 camvert.py --no-allow-external BB-04-Mosaic-99.cmproj
+```
+
+The original `--allow-external` flag remains accepted for compatibility, but
+is no longer necessary.
+
 ### Convert a directory of projects
 
 Use the included `camvert-folder.sh` batch command. From the directory
@@ -192,6 +242,16 @@ The batch command:
 
 An existing output is skipped, not revalidated. Inspect the batch summary
 and review any failed projects before proceeding.
+
+External media is consolidated automatically in version 0.3. If an individual
+project fails, review its error and retry it directly. For example, from the
+directory containing the `cam3` and `cam3-converted` folders:
+
+```bash
+python3 ~/dev/camvert/camvert.py \
+    cam3/BB-04-Mosaic-99.cmproj \
+    cam3-converted/BB-04-Mosaic-99.cmproj
+```
 
 ### Final migration and archiving
 
@@ -252,6 +312,7 @@ Example.cmproj/
             Recording.cmrec/
                 screen.mov
                 camera.mov
+                audiotrack0.mov     (optional separate audio)
                 project.xml
                 cursorlocation.dat
                 cursorImageData.dat
@@ -260,7 +321,8 @@ Example.cmproj/
         ...
 ```
 
-A legacy recording may have separate tracks for the screen, camera and audio.
+A legacy recording may have separate tracks for the screen, camera, camera
+audio, and an additional independent audio source.
 Camtasia's timeline references media using numeric source IDs and track numbers.
 
 The converter:
@@ -270,10 +332,14 @@ The converter:
    obsolete recordings being converted.
 3. Converts the screen recording to H.264.
 4. Copies the camera video without re-encoding and converts its audio to PCM.
-5. Adds the replacement media to the copied package and remaps the source IDs
+5. Remuxes supported separate 32-bit floating-point PCM audio into a WAV file
+   without re-encoding.
+6. Adds the replacement media to the copied package and remaps the source IDs
    and track numbers in its JSON timeline.
-6. Preserves the original project schema version and timeline timing values.
-7. Publishes the new project package after conversion and validation succeed.
+7. Preserves the original project schema version and timeline timing values.
+8. Consolidates referenced external media by default, verifies that
+   all output source references stay within the package, and publishes the new
+   package after conversion and validation succeed.
 
 Modern Camtasia then upgrades the original timeline schema to its current
 format. This avoids the need to reverse-engineer years of project-format
@@ -314,37 +380,94 @@ ffmpeg -c:a aac_at -i camera.mov \
 This preserves the camera's compressed video and decodes the audio to
 uncompressed PCM without further lossy audio encoding.
 
+### Additional independent audio track
+
+Some legacy CMREC recordings also contain `audiotrack0.mov`, commonly a
+separate system-audio recording. Version 0.2 supports the observed four-track
+layout `[0, 0, 2, 2]` (two video and two audio tracks).
+
+In the Bletchley project, the legacy source track mapping is:
+
+| Original track | Contents | Replacement media | New track |
+| --- | --- | --- | ---: |
+| 0 | Screen video | `screen-modern.mp4` | 0 |
+| 1 | Camera video | `camera-modern.mov` | 0 |
+| 2 | Separate stereo audio, 44.1 kHz, 32-bit float | `system-audio.wav` | 0 |
+| 3 | Camera audio, 44.1 kHz, mono | `camera-modern.mov` | 1 |
+
+The extra audio is uncompressed `pcm_f32le` and can be copied into a WAV
+container without any additional audio encoding:
+
+```bash
+ffmpeg -i audiotrack0.mov -map 0:a:0 -c:a copy system-audio.wav
+```
+
+The converter uses the 32-bit source-track metadata to identify the additional
+PCM audio and validates the output codec, duration, sample rate and channel
+count. The independently editable audio references and their timing are
+preserved rather than mixing the two audio sources together. Ambiguous
+four-track layouts and other extra audio codecs are rejected.
+
 ### Why not export to Windows first?
 
 Camtasia 3's Windows project export explicitly warns that CMREC recordings
 are unsupported and will be omitted from the ZIP file. The project metadata
 itself is not the main obstacle; the obsolete recording media is.
 
-## Tested projects
+## Tested projects: 16 out of 16
 
-The initial version was developed using actual Camtasia 3.1.7 projects containing
-recordings from 2013. Both projects opened successfully in Camtasia 2026.0.5
-after conversion.
+The converter was developed using actual Camtasia 3.1.7 projects from the
+Internet History, Technology, and Security (IHTS) course, including recordings
+from 2013.
+
+On December 29, 2026, the entire 16-project IHTS archive successfully completed
+conversion and output package validation on an Apple Silicon M1 Mac.
+
+| Conversion stage | Projects converted |
+| --- | ---: |
+| Initial v0.1 batch | 14 of 16 |
+| v0.2 edge cases | 2 of 2 |
+| Total | **16 of 16** |
+
+Two initial projects were opened in Camtasia 2026.0.5 with their editable
+layouts and timelines intact:
 
 | Project | Original screen recording | Timeline references remapped | Result |
 | --- | ---: | ---: | --- |
 | CC-03-DNS | 7:57.6 | 3 | Opened with separate screen and camera clips, audio, original layout and trimmed duration |
 | BB-03-Smarr-Jobs | 42:01.2 | 35 | Opened with a nearly 49-minute edited timeline, cuts, callouts and inserted video clips |
 
-These are successful migration examples, not a guarantee that every Camtasia
-project or effect will behave identically.
+Version 0.2 resolved the two remaining edge cases. Both successfully
+converted their actual media, remapped their JSON timeline references, and
+passed output package validation:
+
+| Project | Edge case | Timeline references remapped | Result |
+| --- | --- | ---: | --- |
+| BB-01-Bletchley-TTY33 | Four-track CMREC with separate 32-bit PCM audio | 20 | Converted screen, camera, microphone, and separate audio; original screen duration preserved exactly |
+| BB-04-Mosaic-99 | External CMREC reference to another project | 20 | Converted and consolidated the referenced recording into its own output package |
+
+Version 0.3 changes the default to consolidate external media, so the batch
+command no longer requires a separate retry with `--allow-external` for that
+edge case.
+
+The 16-of-16 result refers to successful camvert media conversion and package
+validation. Each final project should still be opened, reviewed and saved as
+a standalone project in modern Camtasia; not every timeline effect or audio
+and video segment has been independently playback-verified.
 
 ## Limitations
 
-This is an experimental archival migration utility (version 0.1).
+This is an experimental archival migration utility (version 0.3).
 
 - It currently accepts legacy JSON project schema version `0.5` as used by
   Camtasia 3.1.7.
-- It supports the observed CMREC layouts: a screen track, or a screen track
-  followed by camera video and camera audio. Other recording layouts may be
-  rejected.
-- Input projects must be standalone packages with their media present. External
-  media references are rejected.
+- Supported legacy track layouts are `[0]`, `[0, 0, 2]`, and
+  `[0, 0, 2, 2]` when exactly one audio track has 32-bit metadata and
+  `audiotrack0.mov` contains `pcm_f32le` audio. Other recording layouts
+  and extra audio codecs are rejected.
+- External media is consolidated by default for trusted projects. Use
+  `--no-allow-external` to reject references outside the source package.
+  External references must resolve to an accessible file or recording.
 - Editable cursor movement, clicks, and cursor appearance metadata are not
   converted. Screen-specific cursor parameters are removed when converting the
   screen clip to an ordinary video clip. Specialized effects may not survive.
@@ -366,7 +489,14 @@ the converted project opens successfully.
 
 - **Unsupported project version or track layout:** Retain the original package.
   A new recording layout may need to be investigated and supported.
-- **Missing media:** Make sure the original is a complete standalone package.
+- **Missing media:** Make sure the original contains all referenced media or
+  that the external paths are still accessible.
+- **Media outside the standalone project:** If using `--no-allow-external`,
+  remove that option only when the external references are expected and trusted.
+  Use a dry run to inspect the paths.
+- **Ambiguous additional audio track:** Do not guess or mix audio tracks.
+  Inspect the CMREC `project.xml`, `project.tscproj`, and audio codec
+  information to identify the layout.
 - **Missing AAC decoder:** Use an FFmpeg build with `aac_at` support.
 - **FFmpeg reports queued buffers:** This warning was observed during both
   successful test conversions. Check the final duration validation and exit
